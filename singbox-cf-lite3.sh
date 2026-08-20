@@ -88,7 +88,7 @@ ensure_swap() {
     local mem
     mem=$(get_mem_mb)
     [[ "$mem" -ge 128 ]] && return 0
-    if ! swapon --show 2>/dev/null | grep -q .; then
+    if ! awk 'NR>1 && $1 != "" {found=1} END {exit !found}' /proc/swaps 2>/dev/null; then
         info "低内存 (${mem}MB) 检测到无 swap，自动创建 128M swap..."
         fallocate -l 128M /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=128 2>/dev/null || true
         if [[ -f /swapfile ]]; then
@@ -142,8 +142,8 @@ command="/usr/local/bin/sing-box"
 command_args="run -C /etc/sing-box/conf"
 command_background=true
 pidfile="/run/sing-box.pid"
-output_log="/var/log/sing-box.log"
-error_log="/var/log/sing-box.log"
+output_log="/etc/sing-box/sing-box.log"
+error_log="/etc/sing-box/sing-box.log"
 respawn_delay=1
 respawn_max=0
 respawn_period=86400
@@ -463,7 +463,12 @@ install_singbox() {
     local download_url=""
     if [[ -n "$SINGBOX_MINI_URL" ]]; then
         download_url="$SINGBOX_MINI_URL"
-        info "使用自定义精简版地址"
+        # 支持 URL 中使用 {arch}；若旧地址写死 amd64，则按当前架构自动替换
+        download_url="${download_url//\{arch\}/$arch}"
+        if [[ "$arch" != "amd64" && "$download_url" == *"linux-amd64"* ]]; then
+            download_url="${download_url//linux-amd64/linux-$arch}"
+        fi
+        info "使用自定义精简版地址: $download_url"
     elif [[ "$mem" -lt 128 ]]; then
         echo ""
         warn "检测到内存仅 ${mem}MB，官方完整版 (~15MB) 可能运行不稳定"
@@ -508,9 +513,11 @@ install_singbox() {
         rm -rf "$tmp"
     fi
 
-    # 验证二进制可用
-    "$SINGBOX_BINARY" version >/dev/null 2>&1 || die "sing-box 二进制不可用"
-    ok "sing-box 安装完成: $("$SINGBOX_BINARY" version 2>/dev/null | head -1)"
+    # 验证二进制可执行；错误的 CPU 架构会在这里被拦截
+    local version_line
+    version_line=$("$SINGBOX_BINARY" version 2>&1 | head -1) || die "sing-box 二进制不可执行（请检查精简内核是否匹配 $(uname -m)）"
+    [[ -n "$version_line" ]] || version_line="custom build"
+    ok "sing-box 安装完成: $version_line"
 }
 
 # ── sing-box 配置生成（六协议，CF/直连完全分离）──────────
@@ -560,11 +567,15 @@ EOF
 {"route":{"final":"direct"}}
 EOF
 
-    "$SINGBOX_BINARY" check -C "$conf_dir" >/dev/null 2>&1 || {
-        echo "sing-box 配置校验失败，inbounds.json 内容：" >&2
+    if ! "$SINGBOX_BINARY" check -C "$conf_dir" >/tmp/singbox-check-$$.log 2>&1; then
+        echo "sing-box 配置校验失败：" >&2
+        cat /tmp/singbox-check-$$.log >&2 || true
+        rm -f /tmp/singbox-check-$$.log
+        echo "inbounds.json：" >&2
         jq . "$conf_dir/inbounds.json" >&2 || true
-        die "sing-box 配置无效"
-    }
+        die "sing-box 配置无效，未重启服务"
+    fi
+    rm -f /tmp/singbox-check-$$.log
     ok "sing-box 六协议配置已校验"
 }
 
@@ -599,17 +610,17 @@ gen_direct_self_signed_cert() {
 prompt_direct_tls() {
     local public_ip="$1"
     local mode cert key sni
-    echo
-    echo "直连 Hysteria2/TUIC 需要 TLS："
-    echo "  1. 自动生成自签名证书（客户端需关闭证书校验）"
-    echo "  2. 使用已有证书/私钥"
+    echo >&2
+    echo "直连 Hysteria2/TUIC 需要 TLS：" >&2
+    echo "  1. 自动生成自签名证书（客户端需关闭证书校验）" >&2
+    echo "  2. 使用已有证书/私钥" >&2
     read -rp "证书模式 [1/2，回车=1]: " mode
     mode="${mode:-1}"
     case "$mode" in
       1)
         gen_direct_self_signed_cert "$public_ip"
         sni="$public_ip"
-        echo "  使用自签名证书，客户端将使用 insecure=1"
+        echo "  使用自签名证书，客户端将使用 insecure=1" >&2
         ;;
       2)
         read -rp "证书文件路径: " cert
@@ -706,15 +717,15 @@ print_links() {
 
 # ── 交互辅助 ───────────────────────────────────────────
 prompt_protocols() {
-    echo
-    echo "协议选择（可多选，逗号分隔）："
-    echo "  1) VLESS+WS       → Cloudflare"
-    echo "  2) Trojan+WS      → Cloudflare"
-    echo "  3) VMess+WS       → Cloudflare"
-    echo "  4) VLESS+Reality  → 直连 IP"
-    echo "  5) Hysteria2      → 直连 IP"
-    echo "  6) TUIC            → 直连 IP"
-    echo "  7) 全部六个"
+    echo >&2
+    echo "协议选择（可多选，逗号分隔）：" >&2
+    echo "  1) VLESS+WS       → Cloudflare" >&2
+    echo "  2) Trojan+WS      → Cloudflare" >&2
+    echo "  3) VMess+WS       → Cloudflare" >&2
+    echo "  4) VLESS+Reality  → 直连 IP" >&2
+    echo "  5) Hysteria2      → 直连 IP" >&2
+    echo "  6) TUIC            → 直连 IP" >&2
+    echo "  7) 全部六个" >&2
     read -rp "请选择 [1-7]（回车=全部）: " proto_raw
     proto_raw="${proto_raw:-7}"
     local -A pmap=(
@@ -849,12 +860,19 @@ do_install() {
     local routes_json
     routes_json=$(build_routes "${protocols[@]}")
 
-    # 直连协议参数
+    # 直连协议参数：Reality 不需要证书；Hysteria2/TUIC 需要 TLS 证书
+    local has_quic=false
+    for p in "${protocols[@]}"; do
+        [[ "$p" == "hysteria2" || "$p" == "tuic" ]] && has_quic=true
+    done
     if [[ "$has_direct" == "true" ]]; then
-        local tls_info tls_sni tls_mode
-        tls_info=$(prompt_direct_tls "$public_ip")
-        tls_sni="${tls_info%%$'\t'*}"
-        tls_mode="${tls_info##*$'\t'}"
+        local tls_sni="" tls_mode="0"
+        if [[ "$has_quic" == "true" ]]; then
+            local tls_info
+            tls_info=$(prompt_direct_tls "$public_ip")
+            tls_sni="${tls_info%%$'\t'*}"
+            tls_mode="${tls_info##*$'\t'}"
+        fi
 
         if printf '%s\n' "${protocols[@]}" | grep -qx reality; then
             gen_reality_keypair
