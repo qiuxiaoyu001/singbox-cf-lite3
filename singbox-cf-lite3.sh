@@ -728,6 +728,9 @@ prompt_protocols() {
     echo "  7) 全部六个" >&2
     read -rp "请选择 [1-7]（回车=全部）: " proto_raw
     proto_raw="${proto_raw:-7}"
+    # 兼容中文全角分隔符：1，5 / 1、5 / 1,5
+    proto_raw="${proto_raw//，/,}"
+    proto_raw="${proto_raw//、/,}"
     local -A pmap=(
       [1]=vless_ws [2]=trojan_ws [3]=vmess_ws
       [4]=reality [5]=hysteria2 [6]=tuic
