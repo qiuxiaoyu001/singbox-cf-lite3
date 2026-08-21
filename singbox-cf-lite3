@@ -19,18 +19,7 @@ CF_API="https://api.cloudflare.com/client/v4"
 MANAGED_PREFIX="sb-cf-lite "
 # 精简版二进制地址（UPX 压缩，~5MB）；留空则从官方下载完整版
 # 自己编译: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" ./cmd/sing-box && upx --best --lzma sing-box
-case "$(uname -m)" in
-    x86_64|amd64)
-        DEFAULT_SINGBOX_MINI_URL="https://github.com/qiuxiaoyu001/singbox-cf-lite3/releases/download/v1.0/sing-box-4in1-linux-amd64"
-        ;;
-    aarch64|arm64)
-        DEFAULT_SINGBOX_MINI_URL="https://github.com/qiuxiaoyu001/singbox-cf-lite3/releases/download/v1.0/sing-box-4in1-linux-arm64"
-        ;;
-    *)
-        DEFAULT_SINGBOX_MINI_URL=""
-        ;;
-esac
-SINGBOX_MINI_URL="${SINGBOX_MINI_URL:-$DEFAULT_SINGBOX_MINI_URL}"
+SINGBOX_MINI_URL="${SINGBOX_MINI_URL:-}"
 SINGBOX_OFFICIAL_API="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
 
 declare -A PROTO_SUFFIX=([vless]="vl" [trojan]="tr" [vmess]="vm" [reality]="re" [hysteria2]="hy2" [tuic]="tuic")
@@ -428,11 +417,11 @@ install_singbox() {
     local mem
     mem=$(get_mem_mb)
 
-    # 优先使用项目精简版内核，失败才回退官方版本
+    # 优先级: SINGBOX_MINI_URL 环境变量 > 低内存自动用精简版 > 官方完整版
     local download_url=""
     if [[ -n "$SINGBOX_MINI_URL" ]]; then
         download_url="$SINGBOX_MINI_URL"
-        info "使用 singbox-cf-lite3 精简版内核"
+        info "使用自定义精简版地址"
     elif [[ "$mem" -lt 128 ]]; then
         echo ""
         warn "检测到内存仅 ${mem}MB，官方完整版 (~15MB) 可能运行不稳定"
