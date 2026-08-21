@@ -2,31 +2,15 @@
 
 # ============================================================
 # NAT VLESS + WS 节点生成器
-#
-# 不安装 sing-box
-# 不下载任何东西
-# 不启动任何服务
-#
-# 只输入：
+# 不需要本地 config.json
+# 只需要输入：
 #   内网端口-外部端口
 #
 # 例如：
 #   80-15636
-#
-# 自动读取：
-#   ./config.json
-#
-# 自动获取：
-#   UUID
-#   WS Path
-#
-# 最终生成：
-#   vless://UUID@CF_IP:外部端口?type=ws&path=...
-#
-# 之后在代理软件里把 CF_IP 手动替换成优选 IP 即可。
 # ============================================================
 
-CONFIG_FILE="./config.json"
+set -u
 
 clear 2>/dev/null || true
 
@@ -36,13 +20,49 @@ echo "=========================================="
 echo
 
 # ------------------------------------------------------------
-# 检查 config.json
+# GitHub 配置
 # ------------------------------------------------------------
 
-if [ ! -f "$CONFIG_FILE" ]; then
-    echo "错误：当前目录没有 config.json"
+GITHUB_RAW="https://raw.githubusercontent.com/qiuxiaoyu001/singbox-cf-lite3/main"
+
+# 远程配置文件
+REMOTE_CONFIG="${GITHUB_RAW}/config.json"
+
+# 本地临时配置
+CONFIG_FILE="/tmp/singbox-node-config.json"
+
+# ------------------------------------------------------------
+# 下载 config.json
+# ------------------------------------------------------------
+
+echo "正在从 GitHub 获取配置..."
+
+if ! curl -fsSL \
+    --connect-timeout 10 \
+    --max-time 20 \
+    "$REMOTE_CONFIG" \
+    -o "$CONFIG_FILE"
+then
+
     echo
-    echo "请把 config.json 和本脚本放在同一个目录。"
+    echo "获取 config.json 失败。"
+    echo
+    echo "请确认 GitHub 仓库中存在："
+    echo
+    echo "config.json"
+    echo
+    echo "地址："
+    echo "$REMOTE_CONFIG"
+    exit 1
+fi
+
+# ------------------------------------------------------------
+# 检查配置是否为空
+# ------------------------------------------------------------
+
+if [ ! -s "$CONFIG_FILE" ]; then
+    echo
+    echo "错误：获取到的 config.json 是空文件。"
     exit 1
 fi
 
@@ -50,7 +70,12 @@ fi
 # 输入端口
 # ------------------------------------------------------------
 
-read -rp "内网-外部端口（例如 80-15636）： " PORT_MAP
+echo
+echo "格式：内网端口-外部端口"
+echo "例如：80-15636"
+echo
+
+read -rp "内网-外部端口： " PORT_MAP
 
 if [[ ! "$PORT_MAP" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
     echo
@@ -64,21 +89,23 @@ IN_PORT="${BASH_REMATCH[1]}"
 OUT_PORT="${BASH_REMATCH[2]}"
 
 # ------------------------------------------------------------
-# 检查端口范围
+# 检查端口
 # ------------------------------------------------------------
 
 if [ "$IN_PORT" -lt 1 ] || [ "$IN_PORT" -gt 65535 ]; then
-    echo "错误：内网端口无效：$IN_PORT"
+    echo
+    echo "错误：内网端口必须是 1-65535。"
     exit 1
 fi
 
 if [ "$OUT_PORT" -lt 1 ] || [ "$OUT_PORT" -gt 65535 ]; then
-    echo "错误：外部端口无效：$OUT_PORT"
+    echo
+    echo "错误：外部端口必须是 1-65535。"
     exit 1
 fi
 
 # ------------------------------------------------------------
-# 从 config.json 自动读取 UUID
+# 自动读取 UUID
 # ------------------------------------------------------------
 
 UUID="$(
@@ -90,15 +117,13 @@ UUID="$(
 
 if [ -z "$UUID" ]; then
     echo
-    echo "错误：无法从 config.json 找到 UUID。"
+    echo "错误：无法从 GitHub 配置中读取 UUID。"
     echo
-    echo "请检查："
-    echo '"id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"'
     exit 1
 fi
 
 # ------------------------------------------------------------
-# 从 config.json 自动读取 WS Path
+# 自动读取 WS Path
 # ------------------------------------------------------------
 
 WS_PATH="$(
@@ -114,7 +139,7 @@ if [ -z "$WS_PATH" ]; then
 fi
 
 # ------------------------------------------------------------
-# VLESS URI 参数编码
+# 自动编码 WS Path
 # ------------------------------------------------------------
 
 ENCODED_PATH="$(
@@ -127,18 +152,59 @@ ENCODED_PATH="$(
 )"
 
 # ------------------------------------------------------------
-# 生成节点
+# 生成 VLESS 节点
 # ------------------------------------------------------------
 
 NODE="vless://${UUID}@CF_IP:${OUT_PORT}?type=ws&path=${ENCODED_PATH}#VLESS-WS"
 
 # ------------------------------------------------------------
-# 保存节点
+# 生成新的 config.json
+#
+# 把原来的内网 port 自动替换成用户输入的 IN_PORT
 # ------------------------------------------------------------
 
-NODE_FILE="./node.txt"
+if command -v python3 >/dev/null 2>&1; then
 
-printf '%s\n' "$NODE" > "$NODE_FILE"
+    python3 - "$CONFIG_FILE" "$IN_PORT" <<'PY'
+import json
+import sys
+
+filename = sys.argv[1]
+port = int(sys.argv[2])
+
+with open(filename, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+# 兼容旧版配置
+if "inbounds" in data and data["inbounds"]:
+    inbound = data["inbounds"][0]
+
+    if "port" in inbound:
+        inbound["port"] = port
+
+    if "listen_port" in inbound:
+        inbound["listen_port"] = port
+
+with open(filename, "w", encoding="utf-8") as f:
+    json.dump(
+        data,
+        f,
+        ensure_ascii=False,
+        indent=4
+    )
+
+    f.write("\n")
+PY
+
+else
+
+    # 没有 python3 时，仅替换旧格式的 port
+    sed -i \
+        -E "0,/\"port\"[[:space:]]*:[[:space:]]*[0-9]+/s//\"port\": ${IN_PORT}/" \
+        "$CONFIG_FILE" \
+        2>/dev/null || true
+
+fi
 
 # ------------------------------------------------------------
 # 输出
@@ -160,12 +226,22 @@ echo "$NODE"
 echo
 echo "=========================================="
 echo
-echo "节点已保存：$NODE_FILE"
-echo
 echo "使用方法："
-echo "1. 复制上面的节点"
+echo
+echo "1. 复制上面的 VLESS 节点"
+echo
 echo "2. 粘贴到代理软件"
-echo "3. 把 CF_IP 改成你优选的 Cloudflare IP"
-echo "4. 其他内容不要改"
+echo
+echo "3. 找到："
+echo
+echo "   CF_IP"
+echo
+echo "4. 把 CF_IP 替换成你自己优选的 Cloudflare IP"
+echo
+echo "5. 其他内容不要修改"
 echo
 echo "=========================================="
+echo
+echo "本次生成的配置已保存到："
+echo "$CONFIG_FILE"
+echo
