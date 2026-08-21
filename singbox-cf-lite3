@@ -1057,7 +1057,7 @@ ensure_shortcut() {
     [[ -f "$target" ]] && return
     cat > "$target" << 'SCEOF'
 #!/bin/sh
-exec bash <(curl -fsSL https://raw.githubusercontent.com/qiuxiaoyu001/singbox-cf-lite2/main/singbox_cf_lite.sh) "$@"
+exec bash <(curl -fsSL https://raw.githubusercontent.com/qiuxiaoyu001/singbox-cf-lite3/main/singbox_cf_lite.sh) "$@"
 SCEOF
     chmod +x "$target"
 }
@@ -1077,7 +1077,7 @@ main() {
     fi
     echo
     echo "  sing-box-cf-lite ($INIT_SYSTEM)"
-    echo "  三协议: VLESS+WS | VMess+WS | Trojan+WS  ·  CF flexible"
+    echo "  六协议: VLESS+WS | VMess+WS | Trojan+WS | VLESS+Reality | Hysteria2 | TUIC"
     echo
     echo "  1. 安装节点"
     echo "  2. 卸载"
