@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # ═══════════════════════════════════════════════════════════
-# sing-box-cf-lite — 六协议混合模式一键脚本
-# CF代理: VLESS+WS | Trojan+WS | VMess+WS
-# 直连:   VLESS+Reality | Hysteria2 | TUIC
+# sing-box-cf-lite — 六协议混合模式
+# CF代理(WS): VLESS | Trojan | VMess
+# 直连:       VLESS+Reality | Hysteria2 | TUIC
 # ═══════════════════════════════════════════════════════════
 
 # ── 常量 ──────────────────────────────────────────────
@@ -21,9 +21,6 @@ CERT_PATH="/etc/sing-box/cert.pem"
 KEY_PATH="/etc/sing-box/key.pem"
 REALITY_KEY_FILE="/etc/sing-box/reality_keys.json"
 
-# Cloudflare 支持的源站 HTTP 端口（flexible SSL 模式下源站明文）
-CF_HTTP_PORTS=(80 8080 8880 2052 2082 2086 2095)
-
 SINGBOX_MINI_URL="${SINGBOX_MINI_URL:-}"
 SINGBOX_OFFICIAL_API="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
 
@@ -31,6 +28,7 @@ declare -A PROTO_SUFFIX=([vless]="vl" [trojan]="tr" [vmess]="vm" [reality]="re" 
 declare -A PROTO_LABEL=([vless]="VLESS+WS" [trojan]="Trojan+WS" [vmess]="VMess+WS" [reality]="VLESS+Reality" [hysteria2]="Hysteria2" [tuic]="TUIC")
 
 # ── 工具 ──────────────────────────────────────────────
+# 状态提示一律走 stderr：部分函数用 stdout 返回 JSON，提示混进去会让 jq 解析失败
 die()  { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*" >&2; }
 info() { printf '\033[36m·\033[0m %s\n' "$*" >&2; }
@@ -51,31 +49,15 @@ urlencode() {
 
 gen_uuid() { cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen | tr '[:upper:]' '[:lower:]'; }
 
-# 判断是否为走 CF 的 WS 协议
+# WS 协议走 CF，其余直连
 is_ws_proto() { case "$1" in vless|trojan|vmess) return 0 ;; *) return 1 ;; esac; }
 
-# 判断端口是否在 CF 支持的 HTTP 端口列表中
-is_cf_http_port() {
-  local p="$1" x
-  for x in "${CF_HTTP_PORTS[@]}"; do [[ "$p" == "$x" ]] && return 0; done
-  return 1
-}
-
-# 从 CF_HTTP_PORTS 中选一个未被占用的端口
-pick_cf_port() {
-  local existing="$1" p
-  for p in "${CF_HTTP_PORTS[@]}"; do
-    echo "$existing" | grep -qw "$p" || { echo "$p"; return; }
-  done
-  die "CF 支持的端口全部被占用，请手动释放一个"
-}
-
-# ── 证书与密钥 ─────────────────────────────────────────
+# ── 证书与 Reality 密钥 ────────────────────────────────
 ensure_cert() {
   local domain="$1"
   [[ -f "$CERT_PATH" && -f "$KEY_PATH" ]] && return 0
   need_cmd openssl
-  info "生成自签 TLS 证书（用于 Hysteria2/TUIC）..."
+  info "生成自签 TLS 证书（Hysteria2/TUIC 用）..."
   openssl req -x509 -newkey rsa:2048 -keyout "$KEY_PATH" -out "$CERT_PATH" \
     -days 3650 -nodes -subj "/CN=${domain}" \
     -addext "subjectAltName=DNS:${domain}" >/dev/null 2>&1 || die "生成自签证书失败"
@@ -87,7 +69,7 @@ ensure_reality_keys() {
   [[ -f "$REALITY_KEY_FILE" ]] && { cat "$REALITY_KEY_FILE"; return; }
   info "生成 Reality 密钥对..."
   local output
-  output=$("$SINGBOX_BINARY" generate reality-keypair 2>/dev/null) || die "生成 reality 密钥失败（sing-box 版本可能过旧）"
+  output=$("$SINGBOX_BINARY" generate reality-keypair 2>/dev/null) || die "生成 reality 密钥失败"
   local priv pub
   priv=$(echo "$output" | grep -i 'PrivateKey' | awk '{print $2}')
   pub=$(echo "$output" | grep -i 'PublicKey' | awk '{print $2}')
@@ -111,12 +93,12 @@ ensure_swap() {
   mem=$(get_mem_mb)
   [[ "$mem" -ge 128 ]] && return 0
   if ! swapon --show 2>/dev/null | grep -q .; then
-    info "低内存 (${mem}MB) 检测到无 swap，自动创建 128M swap..."
+    info "低内存 (${mem}MB)，自动创建 128M swap..."
     fallocate -l 128M /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=128 2>/dev/null || true
     if [[ -f /swapfile ]]; then
       chmod 600 /swapfile
       mkswap /swapfile >/dev/null 2>&1
-      swapon /swapfile 2>/dev/null && ok "swap 已启用 (128M)" || warn "swap 启用失败，请手动配置"
+      swapon /swapfile 2>/dev/null && ok "swap 已启用" || warn "swap 启用失败"
       grep -q '/swapfile' /etc/fstab 2>/dev/null || echo '/swapfile none swap sw 0 0' >> /etc/fstab
     fi
   fi
@@ -148,7 +130,7 @@ install_deps() {
   elif command -v yum &>/dev/null; then
     yum install -y "${missing[@]}"
   else
-    die "无法安装依赖 ${missing[*]}，请手动安装"
+    die "无法安装依赖，请手动安装 curl jq"
   fi
 }
 
@@ -158,7 +140,7 @@ write_openrc_script() {
   cat > "$SINGBOX_OPENRC_SCRIPT" << 'INITEOF'
 #!/sbin/openrc-run
 name="sing-box"
-description="sing-box proxy server (cf-lite)"
+description="sing-box proxy server"
 command="/usr/local/bin/sing-box"
 command_args="run -C /etc/sing-box/conf"
 command_background=true
@@ -178,7 +160,7 @@ INITEOF
 write_systemd_service() {
   cat > /etc/systemd/system/sing-box.service << EOF
 [Unit]
-Description=sing-box service (cf-lite)
+Description=sing-box service
 Documentation=https://sing-box.sagernet.org
 After=network.target nss-lookup.target
 
@@ -196,22 +178,10 @@ WantedBy=multi-user.target
 EOF
 }
 
-svc_enable() {
-  if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl enable sing-box &>/dev/null
-  else rc-update add sing-box default &>/dev/null; fi; true;
-}
-svc_start() {
-  if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl restart sing-box
-  else [[ -f "$SINGBOX_OPENRC_SCRIPT" ]] || write_openrc_script; rc-service sing-box restart; fi
-}
-svc_stop() {
-  if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl stop sing-box &>/dev/null; systemctl disable sing-box &>/dev/null
-  else rc-service sing-box stop &>/dev/null; rc-update del sing-box default &>/dev/null; fi; true;
-}
-svc_is_active() {
-  if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl is-active sing-box &>/dev/null
-  else rc-service sing-box status &>/dev/null 2>&1; fi
-}
+svc_enable()    { if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl enable sing-box &>/dev/null; else rc-update add sing-box default &>/dev/null; fi; true; }
+svc_start()     { if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl restart sing-box; else [[ -f "$SINGBOX_OPENRC_SCRIPT" ]] || write_openrc_script; rc-service sing-box restart; fi; }
+svc_stop()      { if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl stop sing-box &>/dev/null; systemctl disable sing-box &>/dev/null; else rc-service sing-box stop &>/dev/null; rc-update del sing-box default &>/dev/null; fi; true; }
+svc_is_active() { if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl is-active sing-box &>/dev/null; else rc-service sing-box status &>/dev/null 2>&1; fi; }
 
 restart_singbox() {
   [[ "$INIT_SYSTEM" == "systemd" ]] && write_systemd_service && systemctl daemon-reload
@@ -246,11 +216,12 @@ net_mode_label() {
 
 prompt_net_mode() {
   local detected="$1" ans
+  echo >&2
   info "网络环境探测结果: $(net_mode_label "$detected")" >&2
   if [[ "$detected" == "nat" ]]; then
-    echo " 如果这台机器有独立公网 IP、外部能直接连到你要开的端口，这里就该选直连。" >&2
+    echo "  如果这台机器有独立公网 IP、外部能直接连到你要开的端口（云厂商一对一 NAT），这里选直连。" >&2
   else
-    echo " 如果这台机器其实在 NAT/软路由后面，对外端口和本机监听端口不一致，这里要选 NAT。" >&2
+    echo "  如果这台机器在 NAT/软路由后面，对外端口和本机监听端口不一致，这里选 NAT。" >&2
   fi
   read -rp "使用哪种模式? (1=直连, 2=NAT, 回车=用探测结果): " ans
   case "$ans" in
@@ -262,6 +233,13 @@ prompt_net_mode() {
 }
 
 get_listening_ports() { ss -tlnH 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -un | tr '\n' ' '; }
+rand_port() {
+  local existing="$1" p
+  while true; do
+    p=$(( RANDOM % 50000 + 10000 ))
+    echo "$existing" | grep -qw "$p" || { echo "$p"; return; }
+  done
+}
 
 # ── CF API ────────────────────────────────────────────
 cf_call() {
@@ -270,7 +248,6 @@ cf_call() {
   [[ -n "$data" ]] && args+=(-d "$data")
   curl "${args[@]}" "${CF_API}${endpoint}"
 }
-
 cf_call_raw() {
   local method="$1" endpoint="$2" data="${3:-}"
   local args=(-s -X "$method" -H "X-Auth-Email: $CF_EMAIL" -H "X-Auth-Key: $CF_KEY" -H "Content-Type: application/json")
@@ -278,8 +255,7 @@ cf_call_raw() {
   curl "${args[@]}" "${CF_API}${endpoint}"
 }
 
-CF_EMAIL=""
-CF_KEY=""
+CF_EMAIL="" CF_KEY=""
 load_cf_account() {
   [[ -f "$CF_ACCOUNT_PATH" ]] || return 1
   CF_EMAIL=$(jq -r '.email // ""' "$CF_ACCOUNT_PATH")
@@ -341,8 +317,8 @@ cf_upsert_dns() {
     cf_call POST "/zones/${zone_id}/dns_records" "$payload" | jq -r '.result.id'
   fi
 }
-cf_get_ssl() { cf_call GET "/zones/$1/settings/ssl" | jq -r '.result.value'; }
-cf_set_ssl() { cf_call PATCH "/zones/$1/settings/ssl" "$(jq -n --arg v "$2" '{value:$v}')" >/dev/null; }
+cf_get_ssl()  { cf_call GET "/zones/$1/settings/ssl" | jq -r '.result.value'; }
+cf_set_ssl()  { cf_call PATCH "/zones/$1/settings/ssl" "$(jq -n --arg v "$2" '{value:$v}')" >/dev/null; }
 
 # ── CF 安全规则 ───────────────────────────────────────
 cf_get_security_level() { cf_call GET "/zones/$1/settings/security_level" | jq -r '.result.value'; }
@@ -352,11 +328,11 @@ cf_set_browser_check() { cf_call PATCH "/zones/$1/settings/browser_check" "$(jq 
 cf_get_bot_management() { cf_call_raw GET "/zones/$1/bot_management" | jq '.result // {}'; }
 cf_set_bot_fight_off() {
   local zone_id="$1"
-  cf_call_raw PUT "/zones/${zone_id}/bot_management" "$(jq -n '{ enable_js: false, sbfm_likely_automated: "allow", sbfm_definitely_automated: "allow", sbfm_verified_bots: "allow", sbfm_static_resource_protection: false }')" | jq -e '.success' &>/dev/null
+  cf_call_raw PUT "/zones/${zone_id}/bot_management" "$(jq -n '{enable_js:false,sbfm_likely_automated:"allow",sbfm_definitely_automated:"allow",sbfm_verified_bots:"allow",sbfm_static_resource_protection:false}')" | jq -e '.success' &>/dev/null
 }
 cf_restore_bot_management() {
   local zone_id="$1" backup="$2" payload
-  payload=$(echo "$backup" | jq '{ enable_js: .enable_js, sbfm_likely_automated: .sbfm_likely_automated, sbfm_definitely_automated: .sbfm_definitely_automated, sbfm_verified_bots: .sbfm_verified_bots, sbfm_static_resource_protection: .sbfm_static_resource_protection }')
+  payload=$(echo "$backup" | jq '{enable_js:.enable_js,sbfm_likely_automated:.sbfm_likely_automated,sbfm_definitely_automated:.sbfm_definitely_automated,sbfm_verified_bots:.sbfm_verified_bots,sbfm_static_resource_protection:.sbfm_static_resource_protection}')
   cf_call_raw PUT "/zones/${zone_id}/bot_management" "$payload" | jq -e '.success' &>/dev/null
 }
 cf_relax_security() {
@@ -369,7 +345,7 @@ cf_relax_security() {
   local sbfm_likely
   sbfm_likely=$(echo "$bot_mgmt" | jq -r '.sbfm_likely_automated // ""')
   [[ "$sbfm_likely" != "allow" ]] && cf_set_bot_fight_off "$zone_id" && ok "Bot Fight Mode: 已关闭"
-  jq -n --arg sl "$sec_level" --arg bc "$browser_check" --argjson bm "$bot_mgmt" '{security_level:$sl, browser_check:$bc, bot_management:$bm}'
+  jq -n --arg sl "$sec_level" --arg bc "$browser_check" --argjson bm "$bot_mgmt" '{security_level:$sl,browser_check:$bc,bot_management:$bm}'
 }
 cf_restore_security() {
   local zone_id="$1" backup="$2" sl bc bm
@@ -391,17 +367,28 @@ cf_put_origin_rules() {
   local r; r=$(cf_call_raw PUT "/zones/$1/rulesets/phases/http_request_origin/entrypoint" "$(jq -n --argjson r "$2" '{rules:$r}')")
   echo "$r" | jq -e '.success' &>/dev/null || die "Origin Rules 写入失败: $(echo "$r" | jq -c '.errors')"
 }
+# cf_port = 外部映射端口，即 Origin Rules 转发的目标端口
 build_new_origin_rules() {
   local domain="$1" routes_json="$2"
-  # 只筛选 via_cf=true 的 WS 协议
-  echo "$routes_json" | jq --arg d "$domain" --arg pfx "$MANAGED_PREFIX" \
-    '[ .[] | select(.via_cf == true) | { description: ($pfx + .protocol + " " + .path), enabled: true, expression: ("(http.host eq \"" + $d + "\" and http.request.uri.path eq \"" + .path + "\")"), action: "route", action_parameters: { origin: { port: .cf_port } } } ]'
+  echo "$routes_json" | jq --arg d "$domain" --arg pfx "$MANAGED_PREFIX" '[
+    .[] | select(.via_cf == true) | {
+      description: ($pfx + .protocol + " " + .path),
+      enabled: true,
+      expression: ("(http.host eq \"" + $d + "\" and http.request.uri.path eq \"" + .path + "\")"),
+      action: "route",
+      action_parameters: { origin: { port: .cf_port } }
+    }
+  ]'
 }
 apply_origin_rules() {
   local zone_id="$1" domain="$2" routes_json="$3" existing kept new_managed merged
   existing=$(cf_get_origin_rules "$zone_id")
-  kept=$(echo "$existing" | jq --arg d "$domain" --arg pfx "$MANAGED_PREFIX" \
-    '[ .[] | select( (.description | startswith($pfx) | not) or (.expression | ascii_downcase | contains("http.host eq \"" + ($d|ascii_downcase) + "\"") | not) ) ]')
+  kept=$(echo "$existing" | jq --arg d "$domain" --arg pfx "$MANAGED_PREFIX" '[
+    .[] | select(
+      (.description | startswith($pfx) | not) or
+      (.expression | ascii_downcase | contains("http.host eq \"" + ($d|ascii_downcase) + "\"") | not)
+    )
+  ]')
   new_managed=$(build_new_origin_rules "$domain" "$routes_json")
   merged=$(jq -n --argjson a "$kept" --argjson b "$new_managed" '$a + $b')
   cf_put_origin_rules "$zone_id" "$merged"
@@ -414,7 +401,6 @@ get_singbox_arch() {
     aarch64|arm64) echo "arm64" ;;
     armv7l) echo "armv7" ;;
     i386|i686) echo "386" ;;
-    s390x) echo "s390x" ;;
     *) die "不支持的架构: $(uname -m)" ;;
   esac
 }
@@ -422,23 +408,10 @@ install_singbox() {
   echo "正在安装 sing-box ..."
   [[ -f "$SINGBOX_BINARY" ]] && { ok "sing-box 已安装，跳过"; return; }
   local arch; arch=$(get_singbox_arch)
-  local mem; mem=$(get_mem_mb)
   local download_url=""
   if [[ -n "$SINGBOX_MINI_URL" ]]; then
     download_url="$SINGBOX_MINI_URL"
     info "使用自定义精简版地址"
-  elif [[ "$mem" -lt 128 ]]; then
-    warn "检测到内存仅 ${mem}MB，官方完整版可能 OOM"
-    read -rp "使用精简版? (Y/n，回车=是): " use_mini
-    if [[ "${use_mini,,}" =~ ^(|y|yes)$ ]]; then
-      if [[ -z "$SINGBOX_MINI_URL" ]]; then
-        echo " 请设置精简版下载地址: export SINGBOX_MINI_URL=https://你的地址/sing-box-linux-${arch}"
-        read -rp "继续用官方完整版? (y/N): " use_official
-        [[ "${use_official,,}" =~ ^(y|yes)$ ]] || die "已取消，请先配置 SINGBOX_MINI_URL"
-      else
-        download_url="$SINGBOX_MINI_URL"
-      fi
-    fi
   fi
   mkdir -p "$SINGBOX_WORK_DIR" "$SINGBOX_CONF_DIR"
   if [[ -n "$download_url" ]]; then
@@ -477,7 +450,9 @@ EOF
 {"dns":{"servers":[{"tag":"local","type":"local"}],"strategy":"ipv4_only"}}
 EOF
 
-  # inbounds — 六协议，hysteria2/tuic 加 TLS，reality 用真实密钥
+  # WS 协议: 明文 WS (CF flexible)
+  # Reality: reality TLS
+  # Hysteria2/TUIC: 自签 TLS
   local inbounds
   inbounds=$(echo "$routes_json" | jq --arg uid "$uid" --arg rk "$reality_priv" --arg domain "$domain" \
     --arg cert "$CERT_PATH" --arg key "$KEY_PATH" '
@@ -524,7 +499,6 @@ build_link() {
   local uid="$1" domain="$2" proto="$3" path="$4" public_ip="$5" ext_port="$6" reality_pub="$7"
   case "$proto" in
     vless)
-      # 走 CF
       echo "vless://${uid}@${domain}:443?encryption=none&security=tls&type=ws&host=${domain}&path=$(urlencode "$path")#VLESS-WS"
       ;;
     trojan)
@@ -537,11 +511,9 @@ build_link() {
       echo "vmess://$(echo -n "$json" | base64 -w0)"
       ;;
     reality)
-      # 直连源站 IP
       echo "vless://${uid}@${public_ip}:${ext_port}?security=reality&type=tcp&flow=xtls-rprx-vision&sni=www.microsoft.com&pbk=${reality_pub}&sid=00000000#VLESS-Reality"
       ;;
     hysteria2)
-      # 直连源站 IP，自签证书加 insecure
       echo "hysteria2://${uid}@${public_ip}:${ext_port}?sni=${domain}&insecure=1#Hysteria2"
       ;;
     tuic)
@@ -586,7 +558,7 @@ print_links() {
   done < <(echo "$links_json" | jq -r 'to_entries[] | [.key, .value] | @tsv')
 }
 
-# ── 交互辅助 ──────────────────────────────────────────
+# ── 交互辅助 ─────────────────────────────────────────
 prompt_protocols() {
   read -rp "创建协议(1=VLESS+WS,2=Trojan+WS,3=VMess+WS,4=VLESS+Reality,5=Hysteria2,6=TUIC,7=全部): " proto_raw
   local protocols=()
@@ -626,7 +598,9 @@ prompt_path_prefix() {
   echo "$pfx"
 }
 
-# ── 构建路由配置（核心修改：端口校验 + via_cf）────────
+# ── 构建路由配置 ──────────────────────────────────────
+# NAT 模式: 内部监听端口 + 外部映射端口(cf_port)，不校验，完全对齐模板
+# 直连模式: listen_port == cf_port
 build_routes() {
   local net_mode="$1" path_prefix="$2" proto_count="$3"
   shift 3
@@ -634,39 +608,25 @@ build_routes() {
   local routes_json='[]'
 
   if [[ "$net_mode" == "nat" ]]; then
-    info "NAT 模式: 逐个配置每个协议的端口映射"
-    echo
+    echo >&2
+    info "NAT 模式: 逐个配置每个协议的端口映射" >&2
+    echo >&2
     for proto in "${protocols[@]}"; do
-      local int_port ext_port path
-      if is_ws_proto "$proto"; then
-        echo "--- ${PROTO_LABEL[$proto]}（走 Cloudflare，外部端口必须是 CF 支持端口）---"
-        read -rp "${proto} 内部监听端口(sing-box监听): " int_port
-        [[ "$int_port" =~ ^[0-9]+$ ]] || die "无效端口: $int_port"
-        read -rp "${proto} 外部映射端口(CF源站端口，必须是 ${CF_HTTP_PORTS[*]} 之一): " ext_port
-        [[ "$ext_port" =~ ^[0-9]+$ ]] || die "无效端口: $ext_port"
-        is_cf_http_port "$ext_port" || die "CF 不支持端口 $ext_port，必须是: ${CF_HTTP_PORTS[*]}"
-      else
-        echo "--- ${PROTO_LABEL[$proto]}（直连源站，不走 CF，外部端口任意）---"
-        if [[ "$proto" == "hysteria2" || "$proto" == "tuic" ]]; then
-          warn "  此协议为 UDP，路由器需映射 UDP 端口！"
-        fi
-        read -rp "${proto} 内部监听端口(sing-box监听): " int_port
-        [[ "$int_port" =~ ^[0-9]+$ ]] || die "无效端口: $int_port"
-        read -rp "${proto} 外部映射端口(对外暴露，任意): " ext_port
-        [[ "$ext_port" =~ ^[0-9]+$ ]] || die "无效端口: $ext_port"
-      fi
-      path="${path_prefix}-${PROTO_SUFFIX[$proto]}"
+      local int_port ext_port
+      read -rp "${proto} 内部监听端口(sing-box监听): " int_port
+      [[ "$int_port" =~ ^[0-9]+$ ]] || die "无效端口: $int_port"
+      read -rp "${proto} 外部映射端口(对外暴露): " ext_port
+      [[ "$ext_port" =~ ^[0-9]+$ ]] || die "无效端口: $ext_port"
+      local path="${path_prefix}-${PROTO_SUFFIX[$proto]}"
       local via_cf="false"
       is_ws_proto "$proto" && via_cf="true"
       routes_json=$(echo "$routes_json" | jq \
         --arg p "$proto" --argjson lp "$((int_port))" --argjson cp "$((ext_port))" \
         --arg pa "$path" --argjson vc "$via_cf" \
         '. + [{protocol:$p, listen_port:$lp, cf_port:$cp, path:$pa, via_cf:$vc}]')
-      echo
     done
   else
-    # 直连模式
-    read -rp "自定义端口?(逗号分隔，留空=自动分配): " custom_ports_raw
+    read -rp "自定义端口?(逗号分隔，留空=随机): " custom_ports_raw
     local existing_ports; existing_ports=$(get_listening_ports)
     local custom_ports=()
     if [[ -n "$custom_ports_raw" ]]; then
@@ -679,15 +639,8 @@ build_routes() {
       if [[ ${#custom_ports[@]} -gt 0 ]]; then
         port="${custom_ports[$pi]// /}"
         [[ "$port" =~ ^[0-9]+$ ]] || die "无效端口: $port"
-      elif is_ws_proto "$proto"; then
-        # WS 协议自动从 CF 支持端口中选
-        port=$(pick_cf_port "$existing_ports")
       else
-        # 直连协议随机高位端口
-        while true; do
-          port=$(( RANDOM % 50000 + 10000 ))
-          echo "$existing_ports" | grep -qw "$port" || break
-        done
+        port=$(rand_port "$existing_ports")
       fi
       existing_ports="$existing_ports $port"
       local path="${path_prefix}-${PROTO_SUFFIX[$proto]}"
@@ -737,12 +690,11 @@ do_install() {
 
   echo
   echo "配置预览:"
-  echo " 域名: $domain"
-  echo " UUID: $uid"
-  echo " 模式: $net_mode"
-  echo "$routes_json" | jq -r '.[] | " \(.protocol) 监听:\(.listen_port) 外部:\(.cf_port) 路径:\(.path) \(.via_cf and "[CF]" or "[直连]")"'
+  echo "  域名:  $domain"
+  echo "  UUID:  $uid"
+  echo "  模式:  $net_mode"
+  echo "$routes_json" | jq -r '.[] | "  \(.protocol)  监听:\(.listen_port)  外部:\(.cf_port)  路径:\(.path)  \(.via_cf and "[CF]" or "[直连]")"'
   echo
-  warn "WS 协议走 CF（域名:443），Reality/Hysteria2/TUIC 直连源站公网 IP"
   read -rp "确认部署? (Y/n): " confirm
   [[ "${confirm,,}" =~ ^(|y|yes)$ ]] || die "已取消"
 
@@ -758,7 +710,7 @@ do_install() {
   [[ "$INIT_SYSTEM" == "openrc" && ! -f "$SINGBOX_OPENRC_SCRIPT" ]] && write_openrc_script && ok "OpenRC 服务脚本已创建"
   restart_singbox
 
-  # CF 配置（仅 WS 协议需要）
+  # CF 配置
   local public_ip dns_before ssl_before origin_rules_before dns_record_id
   public_ip=$(get_public_ip)
   dns_before=$(cf_get_dns "$zone_id" "$domain" || echo "null")
@@ -770,11 +722,11 @@ do_install() {
   ok "DNS A 记录: $domain -> $public_ip (已代理)"
 
   cf_set_ssl "$zone_id" "flexible"
-  ok "SSL 模式: flexible (CF边缘TLS，源站WS明文)"
+  ok "SSL 模式: flexible"
 
   apply_origin_rules "$zone_id" "$domain" "$routes_json"
   local ws_count; ws_count=$(echo "$routes_json" | jq '[.[] | select(.via_cf==true)] | length')
-  ok "Origin Rules: ${ws_count} 条 (仅 WS 协议，按路径转发)"
+  ok "Origin Rules: ${ws_count} 条 (仅 WS 协议)"
 
   local security_backup; security_backup=$(cf_relax_security "$zone_id")
 
@@ -783,11 +735,13 @@ do_install() {
   links_json=$(gen_all_links "$uid" "$domain" "$routes_json" "$public_ip" "$reality_pub")
   save_links_snapshot "$domain" "$uid" "$links_json" "$public_ip"
 
-  # 状态保存
+  # 状态保存（空值兜底，避免 jq --argjson 失败）
   local dns_existed="false"
   [[ "$dns_before" != "null" ]] && dns_existed="true"
   [[ -n "$origin_rules_before" ]] || origin_rules_before="[]"
   [[ -n "$security_backup" ]] || security_backup="null"
+  [[ -n "$links_json" ]] || links_json="{}"
+  [[ -n "$routes_json" ]] || routes_json="[]"
   save_state "$(jq -n \
     --arg d "$domain" --arg z "$zone_id" --arg u "$uid" --arg s "$short_id" --arg mode "$net_mode" \
     --arg ip "$public_ip" --arg rpub "$reality_pub" \
@@ -795,9 +749,9 @@ do_install() {
     --arg drid "$dns_record_id" --argjson dex "$dns_existed" --argjson drec "$dns_before" \
     --arg ssl "$ssl_before" --argjson orbk "$origin_rules_before" --argjson links "$links_json" \
     --argjson secbk "$security_backup" \
-    '{domain:$d, zone_id:$z, uuid:$u, short_id:$s, net_mode:$mode, public_ip:$ip, reality_pub:$rpub,
-      routes:$routes, managed_dns_record_id:$drid, dns_backup:{existed:$dex, record:$drec},
-      ssl_backup:$ssl, origin_rules_backup:$orbk, security_backup:$secbk, links:$links}')"
+    '{domain:$d,zone_id:$z,uuid:$u,short_id:$s,net_mode:$mode,public_ip:$ip,reality_pub:$rpub,
+      routes:$routes,managed_dns_record_id:$drid,dns_backup:{existed:$dex,record:$drec},
+      ssl_backup:$ssl,origin_rules_backup:$orbk,security_backup:$secbk,links:$links}')"
 
   echo
   ok "部署完成"
@@ -808,7 +762,7 @@ do_install() {
   echo "客户端配置要点:"
   echo " WS 协议(VLESS/Trojan/VMess): 地址=$domain 端口=443 TLS=开启 SNI=$domain 网络=WS"
   echo " 直连协议(Reality/Hysteria2/TUIC): 地址=$public_ip 端口=对应外部端口 不走CF"
-  echo " Hysteria2/TUIC 为 UDP 协议，确保路由器已映射 UDP 端口"
+  echo " Hysteria2/TUIC 为 UDP 协议，确保 NAT/路由器已映射 UDP 端口"
 }
 
 # ── 2. 卸载 ──────────────────────────────────────────
@@ -844,8 +798,7 @@ do_uninstall() {
     echo "无 CF 凭据，跳过恢复"
   fi
   remove_state
-  rm -f "$LAST_LINKS_PATH" "$CF_ACCOUNT_PATH" "$REALITY_KEY_FILE"
-  rm -f "$CERT_PATH" "$KEY_PATH"
+  rm -f "$LAST_LINKS_PATH" "$CF_ACCOUNT_PATH" "$REALITY_KEY_FILE" "$CERT_PATH" "$KEY_PATH"
   ok "已清理订阅快照、CF 凭据、证书和密钥"
   ok "卸载完成"
 }
@@ -875,14 +828,14 @@ do_modify() {
 
   echo
   echo "当前配置 ($net_mode):"
-  echo " 域名: $domain UUID: $uid 公网IP: ${public_ip:-未知}"
-  echo "$routes_json" | jq -r '.[] | " \(.protocol) 监听:\(.listen_port) 外部:\(.cf_port) 路径:\(.path)"'
+  echo "  域名: $domain  UUID: $uid  公网IP: ${public_ip:-未知}"
+  echo "$routes_json" | jq -r '.[] | "  \(.protocol)  监听:\(.listen_port)  外部:\(.cf_port)  路径:\(.path)"'
   echo
-  echo " 1. 修改 UUID"
-  echo " 2. 修改端口"
-  echo " 3. 修改 WS 路径"
-  echo " 4. 全部修改"
-  echo " 0. 返回"
+  echo "  1. 修改 UUID"
+  echo "  2. 修改端口"
+  echo "  3. 修改 WS 路径"
+  echo "  4. 全部修改"
+  echo "  0. 返回"
   echo
   read -rp "请选择 [0-4]: " mc
   local new_uid="$uid" new_routes="$routes_json" changed=false
@@ -904,21 +857,19 @@ do_modify() {
     local pc; pc=$(echo "$new_routes" | jq 'length')
     if [[ "$net_mode" == "nat" ]]; then
       echo "当前映射: $(echo "$new_routes" | jq -r '[.[] | "\(.protocol) \(.listen_port):\(.cf_port)"] | join(", ")')"
-      echo "逐个输入新的 内部:外部 端口（WS协议外部必须是CF支持端口，留空=不改）"
-      local idx=0
-      while IFS=$'\t' read -r proto via; do
-        read -rp "${proto} (内部:外部): " m
-        if [[ -n "$m" ]]; then
+      read -rp "新端口映射(内部:外部，共${pc}组，逗号分隔，留空=不改): " mr
+      if [[ -n "$mr" ]]; then
+        IFS=',' read -ra maps <<< "$mr"
+        [[ ${#maps[@]} -eq $pc ]] || die "数量不匹配"
+        local idx=0
+        for m in "${maps[@]}"; do
           m="${m// /}"; local lp="${m%%:*}" cp="${m##*:}"
           [[ "$lp" =~ ^[0-9]+$ && "$cp" =~ ^[0-9]+$ ]] || die "无效: $m"
-          if [[ "$via" == "true" ]]; then
-            is_cf_http_port "$cp" || die "WS 协议外部端口必须是 CF 支持端口: ${CF_HTTP_PORTS[*]}"
-          fi
           new_routes=$(echo "$new_routes" | jq --argjson i $idx --argjson l "$((lp))" --argjson c "$((cp))" '.[$i].listen_port=$l|.[$i].cf_port=$c')
-        fi
-        idx=$((idx+1))
-      done < <(echo "$new_routes" | jq -r '.[] | [.protocol, (.via_cf|tostring)] | @tsv')
-      changed=true; ok "端口已更新"
+          idx=$((idx+1))
+        done
+        changed=true; ok "端口已更新"
+      fi
     else
       echo "当前端口: $(echo "$new_routes" | jq -r '[.[].listen_port|tostring] | join(",")')"
       read -rp "新端口(逗号分隔，共${pc}个，留空=不改): " pr
@@ -928,10 +879,6 @@ do_modify() {
         local idx=0
         for np in "${nps[@]}"; do
           np="${np// /}"; [[ "$np" =~ ^[0-9]+$ ]] || die "无效: $np"
-          local via; via=$(echo "$new_routes" | jq -r ".[$idx].via_cf")
-          if [[ "$via" == "true" ]]; then
-            is_cf_http_port "$np" || die "WS 协议端口必须是 CF 支持端口: ${CF_HTTP_PORTS[*]}"
-          fi
           new_routes=$(echo "$new_routes" | jq --argjson i $idx --argjson p "$((np))" '.[$i].listen_port=$p|.[$i].cf_port=$p')
           idx=$((idx+1))
         done
@@ -953,7 +900,6 @@ do_modify() {
 
   [[ "$changed" == "true" ]] || { echo "无修改"; return; }
 
-  # 重新生成 reality 密钥（如果 UUID 变了其实不需要，但保持一致）
   local reality_priv
   if [[ -f "$REALITY_KEY_FILE" ]]; then
     reality_priv=$(jq -r '.private_key' "$REALITY_KEY_FILE")
@@ -986,18 +932,18 @@ do_show_config() {
   local state; state=$(load_state 2>/dev/null || true)
   [[ -n "$state" ]] || die "未检测到部署"
   echo
-  echo "域名: $(echo "$state" | jq -r '.domain')"
-  echo "UUID: $(echo "$state" | jq -r '.uuid')"
+  echo "域名:  $(echo "$state" | jq -r '.domain')"
+  echo "UUID:  $(echo "$state" | jq -r '.uuid')"
   echo "公网IP: $(echo "$state" | jq -r '.public_ip // "未知"')"
-  echo "模式: $(echo "$state" | jq -r '.net_mode // "direct"')"
+  echo "模式:  $(echo "$state" | jq -r '.net_mode // "direct"')"
   echo
   echo "入站:"
-  echo "$state" | jq -r '.routes[] | " \(.protocol) 监听:\(.listen_port) 外部:\(.cf_port) 路径:\(.path) \(.via_cf and "[CF]" or "[直连]")"'
+  echo "$state" | jq -r '.routes[] | "  \(.protocol)  监听:\(.listen_port)  外部:\(.cf_port)  路径:\(.path)  \(.via_cf and "[CF]" or "[直连]")"'
   echo
   echo -n "sing-box: "; svc_is_active && echo "运行中" || echo "未运行"
   echo
   echo "内存占用:"
-  ps -o rss= -C sing-box 2>/dev/null | awk '{sum+=$1} END {printf " RSS: %.1f MB\n", sum/1024}' || echo " 无法获取"
+  ps -o rss= -C sing-box 2>/dev/null | awk '{sum+=$1} END {printf "  RSS: %.1f MB\n", sum/1024}' || echo "  无法获取"
   echo
   echo "订阅:"
   print_links "$(echo "$state" | jq '.links')"
@@ -1016,7 +962,7 @@ do_update_ports() {
 
   echo
   echo "当前端口映射:"
-  echo "$routes_json" | jq -r '.[] | " \(.protocol) 监听:\(.listen_port) -> 外部:\(.cf_port) \(.via_cf and "[CF]" or "[直连]")"'
+  echo "$routes_json" | jq -r '.[] | "  \(.protocol)  监听:\(.listen_port) -> 外部:\(.cf_port)"'
   echo
 
   if [[ "$net_mode" != "nat" ]]; then
@@ -1025,30 +971,23 @@ do_update_ports() {
   fi
 
   info "NAT 模式: 更新外部端口"
-  echo " WS 协议外部端口必须是 CF 支持端口: ${CF_HTTP_PORTS[*]}"
-  echo " 直连协议外部端口任意（Hysteria2/TUIC 需 UDP 映射）"
   echo
-
   local new_routes="$routes_json" idx=0
+  # 先收进数组再循环，避免数据流占住 stdin 导致 read 异常
   local rows=() row
-  mapfile -t rows < <(echo "$routes_json" | jq -r '.[] | [.protocol, (.cf_port|tostring), (.via_cf|tostring)] | @tsv')
+  mapfile -t rows < <(echo "$routes_json" | jq -r '.[] | [.protocol, (.cf_port|tostring)] | @tsv')
   for row in "${rows[@]}"; do
-    local proto="${row%%$'\t'*}" rest="${row#*$'\t'}"
-    local old_cp="${rest%%$'\t'*}" via="${rest##*$'\t'}"
-    local ne
-    read -rp "${proto} 新外部端口(当前=${old_cp}${via=="true" && ", 必须CF支持" or ""}): " ne
+    local proto="${row%%$'\t'*}" old_cp="${row##*$'\t'}" ne
+    read -rp "${proto} 新外部端口(当前=${old_cp}): " ne
     [[ -n "$ne" ]] || die "不能为空"
     [[ "$ne" =~ ^[0-9]+$ ]] || die "无效端口: $ne"
-    if [[ "$via" == "true" ]]; then
-      is_cf_http_port "$ne" || die "WS 协议外部端口必须是 CF 支持端口: ${CF_HTTP_PORTS[*]}"
-    fi
     new_routes=$(echo "$new_routes" | jq --argjson i $idx --argjson p "$((ne))" '.[$i].cf_port=$p')
     idx=$((idx+1))
   done
 
   echo
   echo "更新预览:"
-  echo "$new_routes" | jq -r '.[] | " \(.protocol) 监听:\(.listen_port) -> 外部:\(.cf_port)"'
+  echo "$new_routes" | jq -r '.[] | "  \(.protocol)  监听:\(.listen_port) -> 外部:\(.cf_port)"'
   read -rp "确认? (Y/n): " confirm
   [[ "${confirm,,}" =~ ^(|y|yes)$ ]] || die "已取消"
 
@@ -1056,7 +995,7 @@ do_update_ports() {
   apply_origin_rules "$(echo "$state" | jq -r '.zone_id')" "$domain" "$new_routes"
   ok "Origin Rules 已更新"
 
-  # 更新 DNS（如果公网 IP 变了）
+  # 更新 DNS（公网 IP 可能变了）
   local current_public; current_public=$(get_public_ip)
   local zone_id; zone_id=$(echo "$state" | jq -r '.zone_id')
   local current_dns; current_dns=$(cf_get_dns "$zone_id" "$domain")
@@ -1096,7 +1035,7 @@ do_switch_net_mode() {
 
   echo
   echo "当前模式: $(net_mode_label "$cur")"
-  echo "$routes_json" | jq -r '.[] | " \(.protocol) 监听:\(.listen_port) 外部:\(.cf_port)"'
+  echo "$routes_json" | jq -r '.[] | "  \(.protocol)  监听:\(.listen_port)  外部:\(.cf_port)"'
   echo
 
   local target
@@ -1105,7 +1044,7 @@ do_switch_net_mode() {
     echo "切成直连后，对外端口将与 sing-box 监听端口一致。"
   else
     target="nat"
-    echo "切成 NAT 后，需要为每个协议指定对外端口。"
+    echo "切成 NAT 后，需要为每个协议指定对外端口（NAT/路由器上映射到监听端口）。"
   fi
   read -rp "确认切换到 $(net_mode_label "$target")? (y/N): " c
   [[ "${c,,}" =~ ^(y|yes)$ ]] || die "已取消"
@@ -1114,20 +1053,13 @@ do_switch_net_mode() {
   if [[ "$target" == "direct" ]]; then
     new_routes=$(echo "$new_routes" | jq '[.[] | .cf_port = .listen_port]')
   else
-    local idx=0 rows=() row
-    mapfile -t rows < <(echo "$routes_json" | jq -r '.[] | [.protocol, (.listen_port|tostring), (.via_cf|tostring)] | @tsv')
+    local idx=0
+    local rows=() row
+    mapfile -t rows < <(echo "$routes_json" | jq -r '.[] | [.protocol, (.listen_port|tostring)] | @tsv')
     for row in "${rows[@]}"; do
-      local proto="${row%%$'\t'*}" rest="${row#*$'\t'}"
-      local lp="${rest%%$'\t'*}" via="${rest##*$'\t'}"
-      local ep
-      if [[ "$via" == "true" ]]; then
-        read -rp "${proto} 对外端口(监听=${lp}, 必须CF支持, 回车=相同): " ep
-        [[ -z "$ep" ]] && ep="$lp"
-        is_cf_http_port "$ep" || die "WS 协议外部端口必须是 CF 支持端口: ${CF_HTTP_PORTS[*]}"
-      else
-        read -rp "${proto} 对外端口(监听=${lp}, 任意, 回车=相同): " ep
-        [[ -z "$ep" ]] && ep="$lp"
-      fi
+      local proto="${row%%$'\t'*}" lp="${row##*$'\t'}" ep
+      read -rp "${proto} 对外端口(监听=${lp}, 回车=相同): " ep
+      [[ -z "$ep" ]] && ep="$lp"
       [[ "$ep" =~ ^[0-9]+$ ]] || die "无效端口: $ep"
       new_routes=$(echo "$new_routes" | jq --argjson i $idx --argjson p "$((ep))" '.[$i].cf_port=$p')
       idx=$((idx+1))
@@ -1136,7 +1068,7 @@ do_switch_net_mode() {
 
   echo
   echo "更新预览:"
-  echo "$new_routes" | jq -r '.[] | " \(.protocol) 监听:\(.listen_port) 外部:\(.cf_port)"'
+  echo "$new_routes" | jq -r '.[] | "  \(.protocol)  监听:\(.listen_port)  外部:\(.cf_port)"'
   read -rp "确认? (Y/n): " confirm
   [[ "${confirm,,}" =~ ^(|y|yes)$ ]] || die "已取消"
 
@@ -1152,18 +1084,17 @@ do_switch_net_mode() {
   echo; ok "已切换到 $(net_mode_label "$target")"; print_links "$links_json"
 }
 
-# ── 快捷指令 ──────────────────────────────────────────
+# ── 主入口 ────────────────────────────────────────────
 ensure_shortcut() {
   local target="/usr/local/bin/sb"
   [[ -f "$target" ]] && return
   cat > "$target" << 'SCEOF'
 #!/bin/sh
-exec bash /root/singbox_cf_lite_fixed.sh "$@"
+exec bash /root/singbox_cf_lite_v2.sh "$@"
 SCEOF
   chmod +x "$target"
 }
 
-# ── 主入口 ────────────────────────────────────────────
 main() {
   [[ "$(id -u)" == "0" ]] || die "请使用 root 运行此脚本"
   detect_init
@@ -1179,29 +1110,24 @@ main() {
   fi
 
   echo
-  echo " sing-box-cf-lite (混合模式: WS走CF + Reality/Hysteria2/TUIC直连)"
-  echo " 六协议: VLESS+WS | VMess+WS | Trojan+WS | VLESS+Reality | Hysteria2 | TUIC"
+  echo "  sing-box-cf-lite ($INIT_SYSTEM)"
+  echo "  六协议: VLESS+WS | Trojan+WS | VMess+WS | VLESS+Reality | Hysteria2 | TUIC"
   echo
-  echo " 1. 安装节点"
-  echo " 2. 卸载"
-  echo " 3. 查看订阅"
-  echo " 4. 修改配置(UUID/端口/路径)"
-  echo " 5. 查看当前配置"
-  echo " 6. 更新外部端口(NAT换端口)"
-  echo " 7. 重启 sing-box"
-  echo " 8. 切换网络模式(直连/NAT)"
-  [[ -n "$current_domain" ]] && echo " (当前: $current_domain${net_mode:+ [$net_mode]})"
+  echo "  1. 安装节点"
+  echo "  2. 卸载"
+  echo "  3. 查看订阅"
+  echo "  4. 修改配置(UUID/端口/路径)"
+  echo "  5. 查看当前配置"
+  echo "  6. 更新外部端口(NAT换端口)"
+  echo "  7. 重启 sing-box"
+  echo "  8. 切换网络模式(直连/NAT)"
+  [[ -n "$current_domain" ]] && echo "     (当前: $current_domain${net_mode:+ [$net_mode]})"
   echo
   read -rp "请选择 [1-8]: " choice
   case "$choice" in
-    1) do_install ;;
-    2) do_uninstall ;;
-    3) do_show ;;
-    4) do_modify ;;
-    5) do_show_config ;;
-    6) do_update_ports ;;
-    7) do_restart ;;
-    8) do_switch_net_mode ;;
+    1) do_install ;; 2) do_uninstall ;; 3) do_show ;;
+    4) do_modify ;; 5) do_show_config ;; 6) do_update_ports ;;
+    7) do_restart ;; 8) do_switch_net_mode ;;
     *) die "无效选项: $choice" ;;
   esac
 }
